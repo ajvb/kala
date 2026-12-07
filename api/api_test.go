@@ -29,7 +29,7 @@ func generateNewJobMap() map[string]string {
 	return map[string]string{
 		"schedule": scheduleStr,
 		"name":     "mock_job",
-		"command":  "bash -c 'date'",
+		"command":  "echo mock_job ran",
 		"owner":    "example@example.com",
 	}
 }

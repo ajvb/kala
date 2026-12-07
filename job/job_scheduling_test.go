@@ -2,12 +2,12 @@
 package job
 
 import (
+	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
-
-	"testing"
+	"github.com/stretchr/testify/require"
 )
 
 var getWaitDurationTableTests = []struct {
@@ -78,5 +78,29 @@ func TestGetWatiDuration(t *testing.T) {
 		actualDuration := testStruct.Job.GetWaitDuration()
 		log.Warnf("LastAttempted: %s", testStruct.Job.Metadata.LastAttemptedRun)
 		assert.InDelta(t, float64(testStruct.ExpectedDuration), float64(actualDuration), float64(time.Millisecond*50), "Test of "+testStruct.Name)
+	}
+}
+
+// GetWaitDuration returns 0 when Now equals scheduleTime before any run, and
+// advances by the interval once LastAttemptedRun is recorded even if clock
+// time has not moved on.
+func TestGetWaitDurationNowEqualsScheduleBoundary(t *testing.T) {
+	for _, resumeAtNext := range []bool{false, true} {
+		name := "from_last_run"
+		if resumeAtNext {
+			name = "resume_at_next_scheduled_time"
+		}
+		t.Run(name, func(t *testing.T) {
+			clk := newTestClock()
+			j := GetMockRecurringJobWithSchedule(clk.Now(), "PT10S")
+			j.clk = clk
+			j.ResumeAtNextScheduledTime = resumeAtNext
+			require.NoError(t, j.InitDelayDuration(false))
+
+			assert.Equal(t, time.Duration(0), j.GetWaitDuration())
+
+			j.Metadata.LastAttemptedRun = clk.Now()
+			assert.Equal(t, 10*time.Second, j.GetWaitDuration())
+		})
 	}
 }
