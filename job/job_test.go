@@ -1,13 +1,17 @@
 package job
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ajvb/kala/v2/clock"
+	"github.com/ajvb/kala/v2/internal/fakecommands"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScheduleParsing(t *testing.T) {
@@ -50,11 +54,12 @@ func TestBrokenEpsilon(t *testing.T) {
 }
 
 func TestBrokenScheduleTimeHasAlreadyPassed(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
-	fiveMinutesFromNow := time.Now()
-	time.Sleep(time.Millisecond * 30)
-	mockJob := GetMockJobWithSchedule(2, fiveMinutesFromNow, "P1DT10M10S")
+	start := clk.Now()
+	clk.Advance(30 * time.Millisecond)
+	mockJob := GetMockJobWithSchedule(2, start, "P1DT10M10S")
 
 	err := mockJob.Init(cache)
 
@@ -159,17 +164,20 @@ func TestJobDisable(t *testing.T) {
 }
 
 func TestJobRun(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
-	j := GetMockJobWithGenericSchedule(time.Now())
-	j.Init(cache)
+	j := GetMockJobWithGenericSchedule(clk.Now())
+	j.ranChan = make(chan struct{}, 1)
+	require.NoError(t, j.Init(cache))
 	j.Run(cache)
+	awaitJobRan(t, j)
 
-	now := time.Now()
-
-	assert.Equal(t, j.Metadata.SuccessCount, uint(1))
-	assert.WithinDuration(t, j.Metadata.LastSuccess, now, 2*time.Second)
-	assert.WithinDuration(t, j.Metadata.LastAttemptedRun, now, 2*time.Second)
+	j.lock.RLock()
+	defer j.lock.RUnlock()
+	assert.Equal(t, uint(1), j.Metadata.SuccessCount)
+	assert.Equal(t, clk.Now(), j.Metadata.LastSuccess)
+	assert.Equal(t, clk.Now(), j.Metadata.LastAttemptedRun)
 }
 
 func TestJobWithRepeatOfZeroAndNoInterval(t *testing.T) {
@@ -204,39 +212,39 @@ func TestJobWithRepeatOfZeroThatIsDoneAfterRun(t *testing.T) {
 }
 
 func TestJobRunAndRepeat(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
-	oneSecondFromNow := time.Now().Add(time.Second)
-	j := GetMockJobWithSchedule(2, oneSecondFromNow, "PT1S")
+	j := GetMockJobWithSchedule(2, clk.Now().Add(time.Second), "PT1S")
+	j.ranChan = make(chan struct{})
 	j.Init(cache)
 
 	for i := 0; i < 3; i++ {
-		time.Sleep(time.Second)
-		now := time.Now()
+		clk.Advance(time.Second)
+		awaitJobRan(t, j)
 		j.lock.RLock()
-		assert.WithinDuration(t, j.Metadata.LastSuccess, now, 2*time.Second)
-		assert.WithinDuration(t, j.Metadata.LastAttemptedRun, now, 2*time.Second)
+		assert.Equal(t, clk.Now(), j.Metadata.LastSuccess, "run %d", i)
+		assert.Equal(t, clk.Now(), j.Metadata.LastAttemptedRun, "run %d", i)
 		j.lock.RUnlock()
 	}
 }
 
 func TestRecurringJobIsRepeating(t *testing.T) {
-	clk := clock.NewFake(time.Now())
-
+	clk := newTestClock()
 	cache := NewMockCache(WithClock(clk))
 
-	oneSecondFromNow := clk.Now().Add(time.Second * 4)
-	j := GetMockRecurringJobWithSchedule(oneSecondFromNow, "PT5S")
-	j.Init(cache)
+	start := clk.Now().Add(5 * time.Second)
+	j := GetMockRecurringJobWithSchedule(start, "PT5S")
 	j.ranChan = make(chan struct{})
+	require.NoError(t, j.Init(cache))
 
 	for i := 0; i < 2; i++ {
-		clk.Advance(time.Second * 5)
-		awaitJobRan(t, j, time.Second*10)
+		clk.Advance(5 * time.Second)
+		awaitJobRan(t, j)
 		now := clk.Now()
 		j.lock.RLock()
-		assert.WithinDuration(t, j.Metadata.LastSuccess, now, 2*time.Second, "pass", i)
-		assert.WithinDuration(t, j.Metadata.LastAttemptedRun, now, 2*time.Second, "pass", i)
+		assert.Equal(t, now, j.Metadata.LastSuccess, "pass", i)
+		assert.Equal(t, now, j.Metadata.LastAttemptedRun, "pass", i)
 		j.lock.RUnlock()
 	}
 
@@ -247,51 +255,64 @@ func TestRecurringJobIsRepeating(t *testing.T) {
 }
 
 func TestTwoTimesRecurringJobIsDoneAfterThirdRun(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
-	oneSecondFromNow := time.Now().Add(time.Second)
-	j := GetMockJobWithSchedule(2, oneSecondFromNow, "PT1S")
+	j := GetMockJobWithSchedule(2, clk.Now().Add(time.Second), "PT1S")
+	j.ranChan = make(chan struct{})
 	j.Init(cache)
 
 	for i := 0; i < 2; i++ {
-		time.Sleep(time.Second)
+		clk.Advance(time.Second)
+		awaitJobRan(t, j)
 		j.lock.RLock()
-		assert.Equal(t, j.IsDone, false)
+		assert.False(t, j.IsDone)
 		j.lock.RUnlock()
 	}
 
-	time.Sleep(time.Second)
+	clk.Advance(time.Second)
+	awaitJobRan(t, j)
 
 	j.lock.RLock()
-	assert.Equal(t, j.IsDone, true)
+	assert.True(t, j.IsDone)
 	j.lock.RUnlock()
 }
 
+// A failing job is retried only within its epsilon: with each attempt taking
+// 1.5 seconds and an epsilon of 2 seconds, the second attempt ends after the
+// epsilon, so there is no third.
 func TestJobEpsilon(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cmds := fakecommands.New()
+	cmds.Handle("slow-failure", func([]string) (string, error) {
+		clk.Advance(1500 * time.Millisecond)
+		return "", errors.New("exit status 1")
+	})
+	cache := NewMockCache(WithClock(clk), WithCommandRunner(cmds))
 
-	oneSecondFromNow := time.Now().Add(time.Second)
-	j := GetMockJobWithSchedule(0, oneSecondFromNow, "P1DT1S")
+	start := clk.Now().Add(time.Second)
+	j := GetMockJobWithSchedule(0, start, "P1DT1S")
 	j.Epsilon = "PT2S"
-	j.Command = "bash -c 'sleep 1 && cd /etc && touch l'"
+	j.Command = "slow-failure"
 	j.Retries = 200
+	j.ranChan = make(chan struct{})
 	j.Init(cache)
 
-	time.Sleep(time.Second * 4)
-
-	now := time.Now()
+	clk.Advance(time.Second)
+	awaitJobRan(t, j)
 
 	j.lock.RLock()
-	assert.Equal(t, j.Metadata.SuccessCount, uint(0))
-	assert.Equal(t, j.Metadata.ErrorCount, uint(2))
-	assert.WithinDuration(t, j.Metadata.LastError, now, 4*time.Second)
-	assert.WithinDuration(t, j.Metadata.LastAttemptedRun, now, 4*time.Second)
+	assert.Equal(t, uint(0), j.Metadata.SuccessCount)
+	assert.Equal(t, uint(2), j.Metadata.ErrorCount)
+	assert.Equal(t, start.Add(3*time.Second), j.Metadata.LastError)
+	assert.Equal(t, start, j.Metadata.LastAttemptedRun)
 	assert.True(t, j.Metadata.LastSuccess.IsZero())
 	j.lock.RUnlock()
 }
 
 func TestOneOffJobs(t *testing.T) {
-	cache := NewMockCache()
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
 	j := GetMockJob()
 
@@ -303,15 +324,14 @@ func TestOneOffJobs(t *testing.T) {
 	assert.Equal(t, j.Metadata.LastAttemptedRun, time.Time{})
 	j.lock.RUnlock()
 
-	j.Init(cache)
-	// Find a better way to test a goroutine
-	time.Sleep(time.Second)
-	now := time.Now()
+	j.ranChan = make(chan struct{})
+	require.NoError(t, j.Init(cache))
+	awaitJobRan(t, j)
 
 	j.lock.RLock()
 	assert.Equal(t, j.Metadata.SuccessCount, uint(1))
-	assert.WithinDuration(t, j.Metadata.LastSuccess, now, 2*time.Second)
-	assert.WithinDuration(t, j.Metadata.LastAttemptedRun, now, 2*time.Second)
+	assert.Equal(t, clk.Now(), j.Metadata.LastSuccess)
+	assert.Equal(t, clk.Now(), j.Metadata.LastAttemptedRun)
 	assert.Equal(t, j.scheduleTime, time.Time{})
 	assert.Nil(t, j.jobTimer)
 	j.lock.RUnlock()
@@ -319,9 +339,7 @@ func TestOneOffJobs(t *testing.T) {
 
 // Dependent Job Tests
 func TestDependentJobsSimple(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
@@ -343,8 +361,6 @@ func TestDependentJobsSimple(t *testing.T) {
 	assert.Equal(t, j.DependentJobs[0], mockChildJob.Id)
 
 	j.Run(cache)
-	clk.Advance(time.Second * 2)
-	briefPause()
 	n := clk.Now()
 
 	mcj, err := cache.Get(mockChildJob.Id)
@@ -372,9 +388,7 @@ func TestDependentJobsParentDoesNotExist(t *testing.T) {
 
 // Parent with two childs
 func TestDependentJobsTwoChilds(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
@@ -409,8 +423,6 @@ func TestDependentJobsTwoChilds(t *testing.T) {
 	assert.True(t, len(j.DependentJobs) == 2)
 
 	j.Run(cache)
-	clk.Advance(time.Second * 2)
-	briefPause()
 	n := clk.Now()
 
 	assert.WithinDuration(t, mockChildJobOne.Metadata.LastAttemptedRun, n, 4*time.Second)
@@ -424,9 +436,7 @@ func TestDependentJobsTwoChilds(t *testing.T) {
 
 // Parent with child with two childs.
 func TestDependentJobsChildWithTwoChilds(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
@@ -475,8 +485,6 @@ func TestDependentJobsChildWithTwoChilds(t *testing.T) {
 	assert.True(t, len(c.DependentJobs) == 2)
 
 	j.Run(cache)
-	clk.Advance(time.Second * 2)
-	briefPause()
 	n := clk.Now()
 
 	assert.WithinDuration(t, mockChildJob.Metadata.LastAttemptedRun, n, 4*time.Second)
@@ -496,9 +504,7 @@ func TestDependentJobsChildWithTwoChilds(t *testing.T) {
 
 // Parent with a chain of length 5
 func TestDependentJobsFiveChain(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
@@ -576,8 +582,6 @@ func TestDependentJobsFiveChain(t *testing.T) {
 	assert.True(t, len(cFour.DependentJobs) == 1)
 
 	j.Run(cache)
-	clk.Advance(time.Second * 2)
-	briefPause()
 	n := clk.Now()
 
 	assert.WithinDuration(t, mockChildJobOne.Metadata.LastAttemptedRun, n, 4*time.Second)
@@ -598,9 +602,7 @@ func TestDependentJobsFiveChain(t *testing.T) {
 
 // Link in the chain fails
 func TestDependentJobsChainWithFailingJob(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
@@ -610,7 +612,7 @@ func TestDependentJobsChainWithFailingJob(t *testing.T) {
 	mockChildJobOne := GetMockJob()
 	mockChildJobOne.Name = "mock_child_one"
 	// ***Where we make it fail***
-	mockChildJobOne.Command = "bash -c 'cd /etc && touch l'"
+	mockChildJobOne.Command = "false"
 	mockChildJobOne.ParentJobs = []string{
 		mockJob.Id,
 	}
@@ -654,8 +656,6 @@ func TestDependentJobsChainWithFailingJob(t *testing.T) {
 	assert.True(t, len(cTwo.DependentJobs) == 1)
 
 	j.Run(cache)
-	clk.Advance(time.Second)
-	briefPause()
 	n := clk.Now()
 
 	assert.WithinDuration(t, mockChildJobOne.Metadata.LastAttemptedRun, n, 2*time.Second)
@@ -668,10 +668,21 @@ func TestDependentJobsChainWithFailingJob(t *testing.T) {
 
 // Parent with a chain of length 5 with the first being slow and the rest being fast.
 func TestDependentJobsFiveChainWithSlowJob(t *testing.T) {
+	clk := newSteppingClock(newTestClock().Now())
+	cmds := fakecommands.New()
+	cmds.Handle("sleep", func(args []string) (string, error) {
+		if len(args) != 1 {
+			return "", fmt.Errorf("sleep: expected 1 argument, got %d", len(args))
+		}
+		seconds, err := strconv.Atoi(args[0])
+		if err != nil {
+			return "", err
+		}
+		clk.Advance(time.Duration(seconds) * time.Second)
+		return "", nil
+	})
 
-	clk := newSteppingClock(time.Now())
-
-	cache := NewMockCache(WithClock(clk))
+	cache := NewMockCache(WithClock(clk), WithCommandRunner(cmds))
 
 	mockJob := GetMockJobWithGenericSchedule(clk.Now())
 	mockJob.Name = "mock_parent_job"
@@ -680,7 +691,7 @@ func TestDependentJobsFiveChainWithSlowJob(t *testing.T) {
 	mockChildJobOne := GetMockJob()
 	mockChildJobOne.Name = "mock_child_one"
 	// ***Where we make it slow***
-	mockChildJobOne.Command = "bash -c 'sleep 2 && date'"
+	mockChildJobOne.Command = "sleep 2"
 	mockChildJobOne.ParentJobs = []string{
 		mockJob.Id,
 	}
@@ -750,11 +761,8 @@ func TestDependentJobsFiveChainWithSlowJob(t *testing.T) {
 	assert.True(t, len(cFour.DependentJobs) == 1)
 
 	j.Run(cache)
-	clk.Advance(time.Second * 3)
-	briefPause()
 	n := clk.Now()
 
-	// TODO use abtime
 	assert.WithinDuration(t, mockChildJobOne.Metadata.LastAttemptedRun, n, 6*time.Second)
 	assert.WithinDuration(t, mockChildJobOne.Metadata.LastSuccess, n, 6*time.Second)
 	assert.WithinDuration(t, mockChildJobTwo.Metadata.LastAttemptedRun, n, 4*time.Second)
@@ -773,9 +781,7 @@ func TestDependentJobsFiveChainWithSlowJob(t *testing.T) {
 
 // Two Parents with the same child
 func TestDependentJobsTwoParentsSameChild(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	mockJobOne := GetMockJobWithGenericSchedule(clk.Now())
@@ -812,8 +818,6 @@ func TestDependentJobsTwoParentsSameChild(t *testing.T) {
 	assert.True(t, len(parentTwo.DependentJobs) == 1)
 
 	parentOne.Run(cache)
-	clk.Advance(time.Second)
-	briefPause()
 	n := clk.Now()
 
 	assert.WithinDuration(t, parentOne.Metadata.LastAttemptedRun, n, 3*time.Second)
@@ -824,10 +828,7 @@ func TestDependentJobsTwoParentsSameChild(t *testing.T) {
 	assert.True(t, parentTwo.Metadata.LastSuccess.IsZero())
 
 	clk.Advance(time.Second * 3)
-	briefPause()
 	parentTwo.Run(cache)
-	clk.Advance(time.Second)
-	briefPause()
 	n = clk.Now()
 
 	assert.WithinDuration(t, parentTwo.Metadata.LastAttemptedRun, n, 3*time.Second)
@@ -838,10 +839,10 @@ func TestDependentJobsTwoParentsSameChild(t *testing.T) {
 
 // Child gets deleted -- Make sure it is removed from its parent jobs.
 func TestDependentJobsChildGetsDeleted(t *testing.T) {
+	clk := newTestClock()
+	cache := NewMockCache(WithClock(clk))
 
-	cache := NewMockCache()
-
-	mockJob := GetMockJobWithGenericSchedule(time.Now())
+	mockJob := GetMockJobWithGenericSchedule(clk.Now())
 	mockJob.Name = "mock_parent_job"
 	mockJob.Init(cache)
 
@@ -855,7 +856,7 @@ func TestDependentJobsChildGetsDeleted(t *testing.T) {
 	assert.True(t, len(mockJob.DependentJobs) == 1)
 
 	cache.Delete(mockChildJob.Id)
-	time.Sleep(time.Second)
+	cache.waitForCleanups()
 
 	// Check to make sure its deleted
 	_, err := cache.Get(mockChildJob.Id)
@@ -870,9 +871,7 @@ func TestDependentJobsChildGetsDeleted(t *testing.T) {
 
 // Child gets disabled
 func TestDependentJobsChildGetsDisabled(t *testing.T) {
-
-	clk := newSteppingClock(time.Now())
-
+	clk := newSteppingClock(newTestClock().Now())
 	cache := NewMockCache(WithClock(clk))
 
 	// Creates parent job with a schedule
@@ -901,8 +900,6 @@ func TestDependentJobsChildGetsDisabled(t *testing.T) {
 
 	n := clk.Now()
 	j.Run(cache)
-	clk.Advance(time.Second * 2)
-	briefPause()
 
 	// Child job should not have been run
 	assert.True(t, mockChildJob.Metadata.LastSuccess.IsZero())
@@ -945,7 +942,7 @@ func TestDependentJobsParentJobGetsDeleted(t *testing.T) {
 	assert.True(t, len(mockJobBackup.DependentJobs) == 1)
 
 	cache.Delete(mockJob.Id)
-	time.Sleep(time.Second)
+	cache.waitForCleanups()
 
 	// Make sure it is deleted
 	_, err := cache.Get(mockJob.Id)
@@ -969,115 +966,76 @@ func TestDependentJobsParentJobGetsDeleted(t *testing.T) {
 
 // https://github.com/ajvb/kala/issues/237
 func TestDeletedJobsStillRunning(t *testing.T) {
-	mdb2b := NewMemoryDB()
-	cache := NewLockFreeJobCache(mdb2b)
+	runDeletedJobTest(t, func(cache JobCache, j *Job) {
+		require.NoError(t, cache.Delete(j.Id))
+	})
+}
 
-	fiveSecondsFromNow := time.Now().Add(5 * time.Second)
+func TestDeletedFromApiJobsStillRunning(t *testing.T) {
+	runDeletedJobTest(t, func(cache JobCache, j *Job) {
+		found, err := cache.Get(j.Id)
+		require.NoError(t, err)
+		require.NoError(t, found.Delete(cache))
+	})
+}
+
+func runDeletedJobTest(t *testing.T, deleteJob func(JobCache, *Job)) {
+	t.Helper()
+	mdb2b := NewMemoryDB()
+	clk := newTestClock()
+	cache := NewLockFreeJobCache(mdb2b, WithClock(clk), WithCommandRunner(fakecommands.New()))
+	cache.PersistOnWrite = true
+
+	fiveSecondsFromNow := clk.Now().Add(5 * time.Second)
 
 	mockJobTBD := GetMockRecurringJobWithSchedule(fiveSecondsFromNow, "PT1S")
 	mockJobTBD.Name = "mock_job_to_be_deleted"
 	mockJobTBD.Id = "0"
-	mockJobTBD.ranChan = make(chan struct{})
-	mockJobTBD.Init(cache)
+	require.NoError(t, mockJobTBD.Init(cache))
 
 	mockJobNTBD := GetMockRecurringJobWithSchedule(fiveSecondsFromNow, "PT1S")
 	mockJobNTBD.Name = "mock_job_to_not_be_deleted"
 	mockJobNTBD.Id = "1"
-	mockJobNTBD.Init(cache)
+	mockJobNTBD.ranChan = make(chan struct{})
+	require.NoError(t, mockJobNTBD.Init(cache))
 
-	cache.Delete(mockJobTBD.Id)
-	time.Sleep(2 * time.Second)
+	deleteJob(cache, mockJobTBD)
+	cache.waitForCleanups()
 
-	// Make sure it is deleted
 	_, err := cache.Get(mockJobTBD.Id)
-	assert.Error(t, err)
-	assert.Equal(t, ErrJobDoesntExist, err)
+	assert.ErrorIs(t, err, ErrJobDoesntExist)
 
-	// Check if mockChildJobWithNoBackup is deleted
 	allJobsRunning := cache.GetAll()
 	for _, element := range allJobsRunning.Jobs {
-		assert.NotEqual(t, element.Id, "0")
+		assert.NotEqual(t, "0", element.Id)
 	}
 
-	select {
-	case <-mockJobTBD.ranChan:
-		assert.Fail(t, "Expected job not run")
-	case <-time.After(time.Second * 5):
-	}
-}
-
-func TestDeletedFromApiJobsStillRunning(t *testing.T) {
-	mdb2b := NewMemoryDB()
-	cache := NewLockFreeJobCache(mdb2b)
-
-	fiveSecondsFromNow := time.Now().Add(5 * time.Second)
-
-	mockJobTBD := GetMockRecurringJobWithSchedule(fiveSecondsFromNow, "PT1S")
-	mockJobTBD.Name = "mock_job_to_be_deleted_from_api"
-	mockJobTBD.Id = "0"
-	mockJobTBD.ranChan = make(chan struct{})
-	mockJobTBD.Init(cache)
-
-	mockJobNTBD := GetMockRecurringJobWithSchedule(fiveSecondsFromNow, "PT1S")
-	mockJobNTBD.Name = "mock_job_to_not_be_deleted"
-	mockJobNTBD.Id = "1"
-	mockJobNTBD.Init(cache)
-
-	findedJobTBD, _ := cache.Get(mockJobTBD.Id)
-	findedJobTBD.Delete(cache)
-	time.Sleep(2 * time.Second)
-
-	// Make sure it is deleted
-	_, err := cache.Get(mockJobTBD.Id)
-	assert.Error(t, err)
-	assert.Equal(t, ErrJobDoesntExist, err)
-
-	// Check if mockChildJobWithNoBackup is deleted
-	allJobsRunning := cache.GetAll()
-	for _, element := range allJobsRunning.Jobs {
-		assert.NotEqual(t, element.Id, "0")
-	}
-
-	select {
-	case <-mockJobTBD.ranChan:
-		assert.Fail(t, "Expected job not run")
-	case <-time.After(time.Second * 3):
-	}
-}
-
-func waitForJob(j *Job) {
-	for {
-		j.lock.RLock()
-		if j.IsDone {
-			j.lock.RUnlock()
-			break
-		}
-		j.lock.RUnlock()
-		time.Sleep(time.Second)
-	}
+	// The job that was kept runs; the deleted one does not.
+	clk.Advance(5 * time.Second)
+	awaitJobRan(t, mockJobNTBD)
+	assert.Equal(t, 1, clk.Fired(), "only the kept job's timer fired")
+	mockJobTBD.lock.RLock()
+	defer mockJobTBD.lock.RUnlock()
+	assert.Equal(t, uint(0), mockJobTBD.Metadata.NumberOfFinishedRuns, "the deleted job never ran")
 }
 
 func TestOnFailureJobTriggersOnFailure(t *testing.T) {
-	cache := NewMockCache()
+	clk := newSteppingClock(newTestClock().Now())
+	cache := NewMockCache(WithClock(clk))
 
 	onFailureJob := GetMockJob()
+	onFailureJob.ranChan = make(chan struct{})
 	onFailureJob.Init(cache)
-	waitForJob(onFailureJob)
+	awaitJobRan(t, onFailureJob)
 
 	j := GetMockFailingJob()
 	j.OnFailureJob = onFailureJob.Id
-
+	j.ranChan = make(chan struct{})
 	j.Init(cache)
 
-	for {
-		onFailureJob.lock.RLock()
-		if onFailureJob.Metadata.NumberOfFinishedRuns >= 2 {
-			onFailureJob.lock.RUnlock()
-			break
-		}
-		onFailureJob.lock.RUnlock()
-		time.Sleep(time.Second)
-	}
+	// The failing job starts its on-failure job, then finishes.
+	awaitJobRan(t, onFailureJob)
+	awaitJobRan(t, j)
 
 	j.lock.RLock()
 	onFailureJob.lock.RLock()
@@ -1090,18 +1048,19 @@ func TestOnFailureJobTriggersOnFailure(t *testing.T) {
 }
 
 func TestOnFailureJobDoesntTriggerOnSuccess(t *testing.T) {
-	cache := NewMockCache()
+	clk := newSteppingClock(newTestClock().Now())
+	cache := NewMockCache(WithClock(clk))
 
 	onFailureJob := GetMockJob()
+	onFailureJob.ranChan = make(chan struct{})
 	onFailureJob.Init(cache)
-	waitForJob(onFailureJob)
+	awaitJobRan(t, onFailureJob)
 
 	j := GetMockJob()
 	j.OnFailureJob = onFailureJob.Id
-
+	j.ranChan = make(chan struct{})
 	j.Init(cache)
-
-	waitForJob(j)
+	awaitJobRan(t, j)
 
 	j.lock.RLock()
 	onFailureJob.lock.RLock()

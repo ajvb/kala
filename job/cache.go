@@ -40,7 +40,55 @@ func NewJobsMap() *JobsMap {
 	}
 }
 
+// cacheBase holds the clock, command runner, and cleanup tracking shared by
+// both JobCache implementations.
+type cacheBase struct {
+	clk       clock.Clock
+	cmdRunner CommandRunner
+
+	// cleanups tracks the goroutines Delete starts to update the deleted job's
+	// parents and children.
+	cleanups sync.WaitGroup
+}
+
+func newCacheBase(opts []CacheOption) cacheBase {
+	o := newCacheOptions(opts)
+	return cacheBase{
+		clk:       o.clock,
+		cmdRunner: o.cmdRunner,
+	}
+}
+
+// Clock returns the clock the cache and its jobs use.
+func (b *cacheBase) Clock() clock.Clock {
+	return b.clk
+}
+
+// CommandRunner returns the CommandRunner the cache's jobs use.
+func (b *cacheBase) CommandRunner() CommandRunner {
+	return b.cmdRunner
+}
+
+// waitForCleanups waits until the goroutines started by Delete have finished.
+func (b *cacheBase) waitForCleanups() {
+	b.cleanups.Wait()
+}
+
+// cleanupDeletedJob removes j from its parents and dependents asynchronously.
+func (b *cacheBase) cleanupDeletedJob(cache JobCache, j *Job) {
+	b.cleanups.Go(func() {
+		log.Errorln(j.DeleteFromParentJobs(cache)) // todo: review
+	})
+
+	// Remove itself from dependent jobs as a parent job
+	// and possibly delete child jobs if they don't have any other parents.
+	b.cleanups.Go(func() {
+		log.Errorln(j.DeleteFromDependentJobs(cache)) // todo: review
+	})
+}
+
 type MemoryJobCache struct {
+	cacheBase
 	// Jobs is a map from Job id's to pointers to the jobs.
 	// Used as the main "data store" within this cache implementation.
 	jobs           *JobsMap
@@ -48,10 +96,14 @@ type MemoryJobCache struct {
 	PersistOnWrite bool
 }
 
-func NewMemoryJobCache(jobDB JobDB) *MemoryJobCache {
+// NewMemoryJobCache creates a cache. Pass WithClock to use a clock other than
+// the real one, and WithCommandRunner to run local jobs' commands with r
+// rather than as child processes.
+func NewMemoryJobCache(jobDB JobDB, opts ...CacheOption) *MemoryJobCache {
 	return &MemoryJobCache{
-		jobs:  NewJobsMap(),
-		jobDB: jobDB,
+		cacheBase: newCacheBase(opts),
+		jobs:      NewJobsMap(),
+		jobDB:     jobDB,
 	}
 }
 
@@ -66,6 +118,8 @@ func (c *MemoryJobCache) Start(persistWaitTime time.Duration) {
 		log.Fatal(err)
 	}
 	for _, j := range allJobs {
+		j.clk = c.clk
+		j.cmdRunner = c.cmdRunner
 		if j.ShouldStartWaiting() {
 			j.StartWaiting(c, false)
 		}
@@ -136,40 +190,41 @@ func (c *MemoryJobCache) Set(j *Job) error {
 	return nil
 }
 
+// Delete removes the job from the cache and the database. It never holds the
+// cache's lock while waiting for the job's lock: a running job holds its own
+// lock while it reads the cache, so the opposite order deadlocks.
 func (c *MemoryJobCache) Delete(id string) error {
-	c.jobs.Lock.Lock()
-	defer c.jobs.Lock.Unlock()
-
+	c.jobs.Lock.RLock()
 	j := c.jobs.Jobs[id]
+	c.jobs.Lock.RUnlock()
 	if j == nil {
 		return ErrJobDoesntExist
 	}
-	j.lock.Lock()
-	defer j.lock.Unlock()
 
+	j.lock.Lock()
+	if j.deleted {
+		j.lock.Unlock()
+		return ErrJobDoesntExist
+	}
 	err := c.jobDB.Delete(id)
 	if err != nil {
-		err = fmt.Errorf("Error occurred while trying to delete job from db: %s", err)
+		err = fmt.Errorf("Error occurred while trying to delete job from db: %w", err)
 		if c.PersistOnWrite {
+			j.lock.Unlock()
 			return err
 		}
 	}
-
+	j.deleted = true
+	if j.jobTimer != nil {
+		j.jobTimer.Stop()
+	}
 	j.lock.Unlock()
-	j.StopTimer()
-	j.lock.Lock()
 
-	go func() {
-		log.Errorln(j.DeleteFromParentJobs(c)) // todo: review
-	}()
-
-	// Remove itself from dependent jobs as a parent job
-	// and possibly delete child jobs if they don't have any other parents.
-	go func() {
-		log.Errorln(j.DeleteFromDependentJobs(c)) // todo: review
-	}()
-
+	c.jobs.Lock.Lock()
 	delete(c.jobs.Jobs, id)
+	c.jobs.Lock.Unlock()
+
+	c.cleanupDeletedJob(c, j)
 
 	return err
 }
@@ -209,28 +264,23 @@ func (c *MemoryJobCache) PersistEvery(persistWaitTime time.Duration) {
 }
 
 type LockFreeJobCache struct {
+	cacheBase
 	jobs            *hashmap.HashMap
 	jobDB           JobDB
 	retentionPeriod time.Duration
 	PersistOnWrite  bool
-	clk             clock.Clock
 }
 
 // NewLockFreeJobCache creates a cache. Pass WithClock to use a clock other than
-// the real one.
+// the real one, and WithCommandRunner to run local jobs' commands with r
+// rather than as child processes.
 func NewLockFreeJobCache(jobDB JobDB, opts ...CacheOption) *LockFreeJobCache {
-	o := newCacheOptions(opts)
 	return &LockFreeJobCache{
+		cacheBase:       newCacheBase(opts),
 		jobs:            hashmap.New(8), //nolint:mnd
 		jobDB:           jobDB,
 		retentionPeriod: -1,
-		clk:             o.clock,
 	}
-}
-
-// Clock returns the clock the cache and its jobs use.
-func (c *LockFreeJobCache) Clock() clock.Clock {
-	return c.clk
 }
 
 func (c *LockFreeJobCache) Start(persistWaitTime time.Duration, jobstatTtl time.Duration) {
@@ -249,6 +299,7 @@ func (c *LockFreeJobCache) Start(persistWaitTime time.Duration, jobstatTtl time.
 			continue
 		}
 		j.clk = c.clk
+		j.cmdRunner = c.cmdRunner
 		if j.ShouldStartWaiting() {
 			j.StartWaiting(c, false)
 		}
@@ -324,36 +375,35 @@ func (c *LockFreeJobCache) Set(j *Job) error {
 	return nil
 }
 
+// Delete removes the job from the cache and the database.
 func (c *LockFreeJobCache) Delete(id string) error {
 	j, err := c.Get(id)
 	if err != nil {
 		return ErrJobDoesntExist
 	}
 	j.lock.Lock()
-	defer j.lock.Unlock()
+	if j.deleted {
+		j.lock.Unlock()
+		return ErrJobDoesntExist
+	}
 
 	err = c.jobDB.Delete(id)
 	if err != nil {
-		err = fmt.Errorf("Error occurred while trying to delete job from db: %s", err)
+		err = fmt.Errorf("Error occurred while trying to delete job from db: %w", err)
 		if c.PersistOnWrite {
+			j.lock.Unlock()
 			return err
 		}
 	}
-
+	j.deleted = true
+	if j.jobTimer != nil {
+		j.jobTimer.Stop()
+	}
 	j.lock.Unlock()
-	j.StopTimer()
-	j.lock.Lock()
 
-	go func() {
-		log.Errorln(j.DeleteFromParentJobs(c)) // todo: review
-	}()
-	// Remove itself from dependent jobs as a parent job
-	// and possibly delete child jobs if they don't have any other parents.
-	go func() {
-		log.Errorln(j.DeleteFromDependentJobs(c)) // todo: review
-	}()
 	log.Infof("Deleting %s", id)
 	c.jobs.Del(id)
+	c.cleanupDeletedJob(c, j)
 	return err
 }
 

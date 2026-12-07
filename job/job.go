@@ -92,6 +92,10 @@ type Job struct {
 	// A job that was never added to a cache uses the real clock.
 	clk clock.Clock
 
+	// cmdRunner starts a local job's command. Like clk, it is set when the job
+	// is added to a cache; a job that was never added to one uses ExecRunner.
+	cmdRunner CommandRunner
+
 	// If the job is disabled (or the system inoperative) and we pass
 	// the scheduled run point, when the job becomes active again,
 	// normally the job will run immediately.
@@ -112,6 +116,8 @@ type Job struct {
 	Stats []*JobStat `json:"stats"`
 
 	lock sync.RWMutex
+
+	deleted bool
 
 	// Says if a job has been executed right numbers of time
 	// and should not been executed again in the future
@@ -192,6 +198,7 @@ func (j *Job) Init(cache JobCache) error {
 	defer j.lock.Unlock()
 
 	j.clk = clockOf(cache)
+	j.cmdRunner = commandRunnerOf(cache)
 
 	// validate job type and params
 	err := j.validation()
@@ -339,7 +346,21 @@ func (j *Job) StartWaiting(cache JobCache, justRan bool) {
 	waitDuration := j.GetWaitDuration()
 
 	j.lock.Lock()
-	defer j.lock.Unlock()
+	if j.Disabled || j.deleted {
+		if j.jobTimer != nil {
+			j.jobTimer.Stop()
+		}
+		ran := j.ranChan
+		j.lock.Unlock()
+		if justRan && ran != nil {
+			ran <- struct{}{}
+		}
+		return
+	}
+
+	if j.jobTimer != nil {
+		j.jobTimer.Stop()
+	}
 
 	log.Infof("Job %s:%s repeating in %s", j.Name, j.Id, waitDuration)
 
@@ -350,9 +371,11 @@ func (j *Job) StartWaiting(cache JobCache, justRan bool) {
 	// fake clock calls it from Advance).
 	jobRun := func() { go j.Run(cache) }
 	j.jobTimer = j.clock().AfterFunc(waitDuration, jobRun)
+	ran := j.ranChan
+	j.lock.Unlock()
 
-	if justRan && j.ranChan != nil {
-		j.ranChan <- struct{}{}
+	if justRan && ran != nil {
+		ran <- struct{}{}
 	}
 }
 
@@ -360,9 +383,12 @@ func (j *Job) GetWaitDuration() time.Duration {
 	j.lock.RLock()
 	defer j.lock.RUnlock()
 
-	waitDuration := time.Duration(j.scheduleTime.UnixNano() - j.clock().Now().UnixNano())
+	now := j.clock().Now()
+	waitDuration := time.Duration(j.scheduleTime.UnixNano() - now.UnixNano())
 
-	if waitDuration >= 0 {
+	// Only treat a zero wait as the initial run before the job has run; on a
+	// fake clock, Now() can still equal scheduleTime right after the first run.
+	if waitDuration > 0 || (waitDuration == 0 && j.Metadata.LastAttemptedRun.IsZero()) {
 		return waitDuration
 	}
 
@@ -383,20 +409,26 @@ func (j *Job) GetWaitDuration() time.Duration {
 		}
 
 		newRunPoint := j.scheduleTime
-		for newRunPoint.Before(j.clock().Now()) {
-			newRunPoint = j.delayDuration.Add(newRunPoint)
+		if j.Metadata.LastAttemptedRun.IsZero() {
+			for newRunPoint.Before(now) {
+				newRunPoint = j.delayDuration.Add(newRunPoint)
+			}
+		} else {
+			for !newRunPoint.After(now) {
+				newRunPoint = j.delayDuration.Add(newRunPoint)
+			}
 		}
 
-		return newRunPoint.Sub(j.clock().Now())
+		return newRunPoint.Sub(now)
 	}
 
 	if j.Metadata.LastAttemptedRun.IsZero() {
-		waitDuration = j.delayDuration.RelativeTo(j.clock().Now())
+		waitDuration = j.delayDuration.RelativeTo(now)
 	} else {
 		lastRun := j.Metadata.LastAttemptedRun
 		// Needs to be recalculated each time because of Months.
 		lastRun = j.delayDuration.Add(lastRun)
-		waitDuration = lastRun.Sub(j.clock().Now())
+		waitDuration = lastRun.Sub(now)
 	}
 
 	return waitDuration
@@ -517,6 +549,14 @@ func (j *Job) Run(cache JobCache) {
 	}
 
 	j.lock.Lock()
+	if j.deleted {
+		ran := j.ranChan
+		j.lock.Unlock()
+		if ran != nil {
+			ran <- struct{}{}
+		}
+		return
+	}
 	j.Metadata = newMeta
 	if newStat != nil {
 		j.Stats = append(j.Stats, newStat)
@@ -533,17 +573,22 @@ func (j *Job) Run(cache JobCache) {
 	j.lock.RUnlock()
 	j.lock.Lock()
 
-	if j.ShouldStartWaiting() {
+	var ran chan struct{}
+	switch {
+	case j.deleted:
+		ran = j.ranChan
+	case j.ShouldStartWaiting():
 		go j.StartWaiting(cache, true)
-	} else {
+	default:
 		j.IsDone = true
-
-		if j.ranChan != nil {
-			j.ranChan <- struct{}{}
-		}
+		ran = j.ranChan
 	}
 
 	j.lock.Unlock()
+
+	if ran != nil {
+		ran <- struct{}{}
+	}
 }
 
 func (j *Job) StopTimer() {
@@ -592,6 +637,15 @@ func (j *Job) validation() error {
 	}
 	log.Errorf("%s", err)
 	return err
+}
+
+// commandRunner returns the job's CommandRunner: the one it got from its
+// cache, or ExecRunner if it never had one.
+func (j *Job) commandRunner() CommandRunner {
+	if j.cmdRunner == nil {
+		return ExecRunner{}
+	}
+	return j.cmdRunner
 }
 
 // clock returns the job's clock: the one it got from its cache, or the real

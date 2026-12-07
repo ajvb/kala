@@ -8,6 +8,7 @@ import (
 
 	"github.com/ajvb/kala/v2/clock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var recurTableTests = []struct {
@@ -117,56 +118,40 @@ var recurTableTests = []struct {
 //
 // This is useful for ensuring that durations behave correctly on a grand scale.
 func TestRecur(t *testing.T) {
-
 	for _, testStruct := range recurTableTests {
-
-		func() {
-
+		t.Run(testStruct.Name, func(t *testing.T) {
 			now := parseTimeInLocation(t, testStruct.Start, testStruct.Location)
-
 			clk := clock.NewFake(now)
 
 			start := now.Add(time.Second * 5)
 			j := GetMockRecurringJobWithSchedule(start, testStruct.Interval)
 			j.succeedInstantly = true // Eliminate any potential variance due to the overhead of shelling out.
+			j.ranChan = make(chan struct{})
 
 			cache := NewMockCache(WithClock(clk))
-			j.Init(cache)
-			j.ranChan = make(chan struct{})
+			require.NoError(t, j.Init(cache))
 
 			checkpoints := append([]string{testStruct.Start}, testStruct.Checkpoints...)
 
 			for i, chk := range checkpoints {
-
+				fired := clk.Fired()
 				clk.Advance(parseTimeInLocation(t, chk, testStruct.Location).Sub(clk.Now()))
-
-				select {
-				case <-j.ranChan:
+				if clk.Fired() != fired {
 					t.Fatalf("Expected job not run on checkpoint %d of test %s.", i, testStruct.Name)
-				case <-time.After(time.Second * 1):
 				}
 
 				j.lock.RLock()
 				assert.Equal(t, i, int(j.Metadata.SuccessCount), fmt.Sprintf("1st Test of %s index %d", testStruct.Name, i))
 				j.lock.RUnlock()
 
-				clk.Advance(time.Second * 6)
-
-				select {
-				case <-j.ranChan:
-				case <-time.After(time.Second * 5):
-					t.Fatalf("Expected job to have run on checkpoint %d of test %s.", i, testStruct.Name)
-				}
+				clk.Advance(5 * time.Second)
+				awaitJobRan(t, j)
+				clk.Advance(time.Second)
 
 				j.lock.RLock()
 				assert.Equal(t, i+1, int(j.Metadata.SuccessCount), fmt.Sprintf("2nd Test of %s index %d", testStruct.Name, i))
 				j.lock.RUnlock()
-
-				time.Sleep(time.Millisecond * 500)
 			}
-
-		}()
-
+		})
 	}
-
 }

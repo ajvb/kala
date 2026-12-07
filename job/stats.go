@@ -26,16 +26,20 @@ func NewKalaStats(cache JobCache) *KalaStats {
 	}
 	jobs := cache.GetAll()
 	jobs.Lock.RLock()
-	defer jobs.Lock.RUnlock()
+	snapshot := make([]*Job, 0, len(jobs.Jobs))
+	for _, j := range jobs.Jobs {
+		snapshot = append(snapshot, j)
+	}
+	jobs.Lock.RUnlock()
 
-	ks.Jobs = len(jobs.Jobs)
+	ks.Jobs = len(snapshot)
 	if ks.Jobs == 0 {
 		return ks
 	}
 
 	nextRun := time.Time{}
 	lastRun := time.Time{}
-	for _, job := range jobs.Jobs {
+	for _, job := range snapshot {
 		func() {
 			job.lock.RLock()
 			defer job.lock.RUnlock()
