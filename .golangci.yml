@@ -90,6 +90,21 @@ linters:
           - lll
           - mnd
           - nestif
+      # The contract suite is test code that lives in a regular package so
+      # that other modules can import it.
+      - path: storage/storagetest/
+        linters:
+          - dupl
+          - errcheck
+          - gocognit
+          - goconst
+          - gocyclo
+          - gosec
+          - lll
+          - mnd
+          - nestif
+          - prealloc
+          - unparam
       - linters:
           - lll
         source: "(//|Errorf|Printf|logf|Fatalf|Flags|Wrapf|Newf|Warnf)"
