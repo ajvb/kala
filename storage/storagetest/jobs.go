@@ -336,8 +336,8 @@ var jobCases = []testCase{
 			t.Fatal(err)
 		}
 		var ids []string
-		for _, k := range kids {
-			ids = append(ids, k.Definition.ID)
+		for i := range kids {
+			ids = append(ids, kids[i].Definition.ID)
 		}
 		if got := strings.Join(ids, ""); got != "xy" {
 			t.Fatalf("children = %q, want xy", got)

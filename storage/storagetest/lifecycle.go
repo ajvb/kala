@@ -55,12 +55,12 @@ var lifecycleCases = []testCase{
 			}
 		}
 	}},
-	{"every method fails with the context error when it is cancelled", func(t *testing.T, s storage.Store) {
+	{"every method fails with the context error when it is canceled", func(t *testing.T, s storage.Store) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		for name, call := range calls(s) {
 			if err := call(ctx); !isErr(err, context.Canceled) {
-				t.Errorf("%s with a cancelled context = %v, want context.Canceled", name, err)
+				t.Errorf("%s with a canceled context = %v, want context.Canceled", name, err)
 			}
 		}
 		if _, err := s.CreateJob(ctx, localJob("a")); !isErr(err, context.Canceled) {

@@ -83,8 +83,8 @@ func listAllJobs(t *testing.T, s storage.Store, limit int) []string {
 		if err != nil {
 			t.Fatalf("ListJobs() = %v", err)
 		}
-		for _, j := range jobs {
-			ids = append(ids, j.Definition.ID)
+		for i := range jobs {
+			ids = append(ids, jobs[i].Definition.ID)
 		}
 		if next == "" {
 			return ids
@@ -105,8 +105,8 @@ func listAllRuns(t *testing.T, s storage.Store, jobID string, limit int) []strin
 		if err != nil {
 			t.Fatalf("ListRuns() = %v", err)
 		}
-		for _, r := range runs {
-			ids = append(ids, r.ID)
+		for i := range runs {
+			ids = append(ids, runs[i].ID)
 		}
 		if next == "" {
 			return ids

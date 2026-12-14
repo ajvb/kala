@@ -2,7 +2,7 @@
 // one for job definitions and state, one for run records and run output.
 //
 // Every method takes a context. Before doing anything else a method returns
-// the context's error if it is cancelled, then ErrClosed if the store is
+// the context's error if it is canceled, then ErrClosed if the store is
 // closed; arguments are validated after that. Values passed in and returned are
 // copies, so callers may modify them without affecting stored data. Times are
 // stored with at least millisecond precision and compared with time.Time.Equal.
