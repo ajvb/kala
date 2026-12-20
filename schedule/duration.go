@@ -10,6 +10,7 @@ import (
 
 const (
 	fieldSchedule = "schedule"
+	fieldDuration = "duration"
 	partFormat    = "format"
 	partRepeat    = "repeat"
 	partStart     = "start"
@@ -76,56 +77,60 @@ func writeUnit(b *strings.Builder, v int, suffix byte) {
 
 // ParseDuration parses a strict ISO 8601 duration string such as "P1Y2M3DT4H5M6S"
 // or "P2W". Errors are returned as *model.ValidationErrors wrapping
-// model.ErrValidation.
+// model.ErrValidation with field "duration".
 func ParseDuration(raw string) (Duration, error) {
-	if raw == "" || raw[0] != 'P' {
-		return Duration{}, fieldErr(partDuration, "must start with P followed by at least one unit")
-	}
-	rest := raw[1:]
-	if d, ok, err := parseWeekDuration(rest); ok || err != nil {
-		return d, err
-	}
-	return parseStandardDuration(rest)
+	return parseDuration(fieldDuration, "", raw)
 }
 
-func parseWeekDuration(rest string) (Duration, bool, error) {
+func parseDuration(field, part, raw string) (Duration, error) {
+	if raw == "" || raw[0] != 'P' {
+		return Duration{}, validationErr(field, part, "must start with P followed by at least one unit")
+	}
+	rest := raw[1:]
+	if d, ok, err := parseWeekDuration(field, part, rest); ok || err != nil {
+		return d, err
+	}
+	return parseStandardDuration(field, part, rest)
+}
+
+func parseWeekDuration(field, part, rest string) (Duration, bool, error) {
 	if !strings.ContainsRune(rest, 'W') {
 		return Duration{}, false, nil
 	}
 	if rest[len(rest)-1] != 'W' {
-		return Duration{}, true, fieldErr(partDuration, "week duration cannot be combined with other units")
+		return Duration{}, true, validationErr(field, part, "week duration cannot be combined with other units")
 	}
-	val, err := parseNonNegInt(rest[:len(rest)-1])
+	val, err := parseNonNegInt(field, part, rest[:len(rest)-1])
 	if err != nil {
 		return Duration{}, true, err
 	}
 	return Duration{Weeks: val}, true, nil
 }
 
-func parseStandardDuration(rest string) (Duration, error) {
+func parseStandardDuration(field, part, rest string) (Duration, error) {
 	datePart, timePart, hasT := strings.Cut(rest, "T")
 	if hasT && timePart == "" {
-		return Duration{}, fieldErr(partDuration, "time designator T must be followed by at least one unit")
+		return Duration{}, validationErr(field, part, "time designator T must be followed by at least one unit")
 	}
 	if datePart == "" && !hasT {
-		return Duration{}, fieldErr(partDuration, "must include at least one unit")
+		return Duration{}, validationErr(field, part, "must include at least one unit")
 	}
 
 	var d Duration
 	if datePart != "" {
-		if err := parseDatePart(datePart, &d); err != nil {
+		if err := parseDatePart(field, part, datePart, &d); err != nil {
 			return Duration{}, err
 		}
 	}
 	if hasT {
-		if err := parseTimePart(timePart, &d); err != nil {
+		if err := parseTimePart(field, part, timePart, &d); err != nil {
 			return Duration{}, err
 		}
 	}
 	return d, nil
 }
 
-func parseDatePart(s string, d *Duration) error {
+func parseDatePart(field, part, s string, d *Duration) error {
 	const (
 		orderYear  = 1
 		orderMonth = 2
@@ -133,7 +138,7 @@ func parseDatePart(s string, d *Duration) error {
 	)
 	lastOrder := 0
 	for len(s) > 0 {
-		val, unit, next, err := scanDurationUnit(s)
+		val, unit, next, err := scanDurationUnit(field, part, s)
 		if err != nil {
 			return err
 		}
@@ -149,10 +154,10 @@ func parseDatePart(s string, d *Duration) error {
 			order = orderDay
 			d.Days = val
 		default:
-			return fieldErr(partDuration, "unexpected date unit")
+			return validationErr(field, part, "unexpected date unit")
 		}
 		if order <= lastOrder {
-			return fieldErr(partDuration, "date units must appear once in Y, M, D order")
+			return validationErr(field, part, "date units must appear once in Y, M, D order")
 		}
 		lastOrder = order
 		s = next
@@ -160,7 +165,7 @@ func parseDatePart(s string, d *Duration) error {
 	return nil
 }
 
-func parseTimePart(s string, d *Duration) error {
+func parseTimePart(field, part, s string, d *Duration) error {
 	const (
 		orderHour   = 1
 		orderMinute = 2
@@ -168,7 +173,7 @@ func parseTimePart(s string, d *Duration) error {
 	)
 	lastOrder := 0
 	for len(s) > 0 {
-		val, unit, next, err := scanDurationUnit(s)
+		val, unit, next, err := scanDurationUnit(field, part, s)
 		if err != nil {
 			return err
 		}
@@ -184,10 +189,10 @@ func parseTimePart(s string, d *Duration) error {
 			order = orderSecond
 			d.Seconds = val
 		default:
-			return fieldErr(partDuration, "unexpected time unit")
+			return validationErr(field, part, "unexpected time unit")
 		}
 		if order <= lastOrder {
-			return fieldErr(partDuration, "time units must appear once in H, M, S order")
+			return validationErr(field, part, "time units must appear once in H, M, S order")
 		}
 		lastOrder = order
 		s = next
@@ -195,39 +200,43 @@ func parseTimePart(s string, d *Duration) error {
 	return nil
 }
 
-func scanDurationUnit(s string) (val int, unit byte, rest string, err error) {
+func scanDurationUnit(field, part, s string) (val int, unit byte, rest string, err error) {
 	i := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i++
 	}
 	if i == 0 || i >= len(s) {
-		return 0, 0, "", fieldErr(partDuration, "expected non-negative integer followed by unit")
+		return 0, 0, "", validationErr(field, part, "expected non-negative integer followed by unit")
 	}
-	val, err = parseNonNegInt(s[:i])
+	val, err = parseNonNegInt(field, part, s[:i])
 	if err != nil {
 		return 0, 0, "", err
 	}
 	return val, s[i], s[i+1:], nil
 }
 
-func parseNonNegInt(digits string) (int, error) {
+func parseNonNegInt(field, part, digits string) (int, error) {
 	if digits == "" {
-		return 0, fieldErr(partDuration, "expected digits before unit")
+		return 0, validationErr(field, part, "expected digits before unit")
 	}
 	for i := range len(digits) {
 		if digits[i] < '0' || digits[i] > '9' {
-			return 0, fieldErr(partDuration, "duration values must be non-negative integers")
+			return 0, validationErr(field, part, "duration values must be non-negative integers")
 		}
 	}
 	n, err := strconv.ParseInt(digits, base10, bitSize64)
 	if err != nil || n < 0 || n > math.MaxInt32 {
-		return 0, fieldErr(partDuration, "duration value is out of range")
+		return 0, validationErr(field, part, "duration value is out of range")
 	}
 	return int(n), nil
 }
 
-func fieldErr(part, message string) error {
+func validationErr(field, part, message string) error {
 	var errs model.ValidationErrors
-	errs.Add(fieldSchedule, part, message)
+	errs.Add(field, part, message)
 	return errs.Err()
+}
+
+func fieldErr(part, message string) error {
+	return validationErr(fieldSchedule, part, message)
 }

@@ -129,6 +129,33 @@ func TestISO8601MonthEndAndLeapYearClamping(t *testing.T) {
 			},
 		},
 		{
+			name: "century non-leap 1900 and leap 2000 and non-leap 2100",
+			raw:  "R/1896-02-29T00:00:00Z/P4Y",
+			want: []time.Time{
+				time.Date(1896, 2, 29, 0, 0, 0, 0, time.UTC),
+				time.Date(1900, 2, 28, 0, 0, 0, 0, time.UTC),
+				time.Date(1904, 2, 29, 0, 0, 0, 0, time.UTC),
+			},
+		},
+		{
+			name: "century leap year 2000 preserves Feb 29 and 2100 clamps to Feb 28",
+			raw:  "R/1996-02-29T00:00:00Z/P4Y",
+			want: []time.Time{
+				time.Date(1996, 2, 29, 0, 0, 0, 0, time.UTC),
+				time.Date(2000, 2, 29, 0, 0, 0, 0, time.UTC),
+				time.Date(2004, 2, 29, 0, 0, 0, 0, time.UTC),
+			},
+		},
+		{
+			name: "century non-leap 2100 clamps Feb 29 to Feb 28",
+			raw:  "R/2096-02-29T00:00:00Z/P4Y",
+			want: []time.Time{
+				time.Date(2096, 2, 29, 0, 0, 0, 0, time.UTC),
+				time.Date(2100, 2, 28, 0, 0, 0, 0, time.UTC),
+				time.Date(2104, 2, 29, 0, 0, 0, 0, time.UTC),
+			},
+		},
+		{
 			name: "multi-unit P1M2DT3H applies months clamped then days then hours in start offset",
 			raw:  "R/2025-01-31T00:00:00+05:30/P1M2DT3H",
 			want: []time.Time{
@@ -316,9 +343,12 @@ func TestISO8601MatchesReferenceImplementation(t *testing.T) {
 			d.Years = r.Intn(3)
 			d.Months = 1 + r.Intn(11)
 		case 2: // mixed calendar + fixed
+			d.Years = r.Intn(2)
 			d.Months = 1 + r.Intn(4)
 			d.Days = r.Intn(5)
 			d.Hours = r.Intn(24)
+			d.Minutes = r.Intn(60)
+			d.Seconds = r.Intn(60)
 		case 3: // weeks
 			d.Weeks = 1 + r.Intn(4)
 		}
@@ -352,6 +382,10 @@ func TestISO8601MatchesReferenceImplementation(t *testing.T) {
 				ref = base.Add(jitter)
 			}
 		}
+		// Alternate ref's timezone between start's location and UTC/other offset.
+		if r.Intn(2) == 0 {
+			ref = ref.UTC()
+		}
 		clk := clock.NewFake(ref)
 		now := clk.Now()
 
@@ -361,6 +395,14 @@ func TestISO8601MatchesReferenceImplementation(t *testing.T) {
 			t.Errorf("NextAfter mismatch for start=%v d=%s rep=%d ref=%v: got (%v,%v) want (%v,%v)",
 				start, d, repeats, now, gotNext, gotNextOK, wantNext, wantNextOK)
 			return false
+		}
+		if gotNextOK {
+			_, gotOff := gotNext.Zone()
+			_, startOff := start.Zone()
+			if gotOff != startOff {
+				t.Errorf("NextAfter zone offset = %d, want start offset %d", gotOff, startOff)
+				return false
+			}
 		}
 
 		gotLatest, gotLatestOK := s.LatestAtOrBefore(now)
@@ -451,6 +493,83 @@ func TestISO8601OccurrenceBoundariesAndOverflow(t *testing.T) {
 		want := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 		if !ok || !latest.Equal(want) {
 			t.Errorf("LatestAtOrBefore in year 10000 = (%v, %v), want (%v, true)", latest, ok, want)
+		}
+	})
+
+	t.Run("zero-value ISO8601 and MaxInt64 repeats return false safely", func(t *testing.T) {
+		var zero schedule.ISO8601
+		clk := clock.NewFake(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+		if _, ok := zero.Occurrence(0); ok {
+			t.Error("zero.Occurrence(0) = ok, want false")
+		}
+		if _, ok := zero.NextAfter(clk.Now()); ok {
+			t.Error("zero.NextAfter() = ok, want false")
+		}
+		if _, ok := zero.LatestAtOrBefore(clk.Now()); ok {
+			t.Error("zero.LatestAtOrBefore() = ok, want false")
+		}
+		maxRep := schedule.ISO8601{Repeats: math.MaxInt64, Start: clk.Now()}
+		if _, ok := maxRep.MaxRuns(); ok {
+			t.Error("MaxRuns(MaxInt64) = ok, want false")
+		}
+		negDur := schedule.ISO8601{Repeats: -1, Start: clk.Now(), Interval: schedule.Duration{Days: -1}}
+		if _, ok := negDur.NextAfter(clk.Now()); ok {
+			t.Error("negative Duration NextAfter = ok, want false")
+		}
+	})
+
+	t.Run("negative offset near year 9999 enforces UTC year <= 9999", func(t *testing.T) {
+		s, err := schedule.ParseISO8601("R/2030-12-31T23:00:00-05:00/P1Y")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// k=7969 would be 9999-12-31T23:00:00-05:00 = 10000-01-01T04:00:00Z (invalid UTC year).
+		if _, ok := s.Occurrence(7969); ok {
+			t.Error("Occurrence(7969) shifting into year 10000 UTC = ok, want false")
+		}
+		occ, ok := s.Occurrence(7968)
+		if !ok || occ.Year() != 9998 {
+			t.Fatalf("Occurrence(7968) = (%v, %v), want year 9998", occ, ok)
+		}
+
+		// Fixed-step negative offset at -12:00 with PT1S: last valid UTC instant is 9999-12-31T23:59:59Z = 9999-12-31T11:59:59-12:00.
+		fixedNeg, err := schedule.ParseISO8601("R/2030-01-01T00:00:00-12:00/PT1S")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hugeRef := time.Unix(math.MaxInt64-62135596800, 0).UTC()
+		latest, ok := fixedNeg.LatestAtOrBefore(hugeRef)
+		want := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+		if !ok || !latest.Equal(want) {
+			t.Errorf("fixedNeg LatestAtOrBefore(maxTime) = (%v, %v), want %v", latest, ok, want)
+		}
+	})
+
+	t.Run("finite calendar schedule overflowing before Repeats and unlimited calendar with maxTime", func(t *testing.T) {
+		finiteCal, err := schedule.ParseISO8601("R5/2030-01-01T00:00:00Z/P5000Y")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hugeRef := time.Unix(math.MaxInt64-62135596800, 0).UTC()
+		if _, ok := finiteCal.NextAfter(hugeRef); ok {
+			t.Error("finiteCal NextAfter(maxTime) = ok, want false")
+		}
+		latest, ok := finiteCal.LatestAtOrBefore(hugeRef)
+		want := time.Date(7030, 1, 1, 0, 0, 0, 0, time.UTC)
+		if !ok || !latest.Equal(want) {
+			t.Errorf("finiteCal LatestAtOrBefore(maxTime) = (%v, %v), want %v", latest, ok, want)
+		}
+
+		unlimCal, err := schedule.ParseISO8601("R/2030-01-01T00:00:00Z/P5000Y")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := unlimCal.NextAfter(hugeRef); ok {
+			t.Error("unlimCal NextAfter(maxTime) = ok, want false")
+		}
+		latestUnlim, ok := unlimCal.LatestAtOrBefore(hugeRef)
+		if !ok || !latestUnlim.Equal(want) {
+			t.Errorf("unlimCal LatestAtOrBefore(maxTime) = (%v, %v), want %v", latestUnlim, ok, want)
 		}
 	})
 

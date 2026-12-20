@@ -26,7 +26,7 @@ const (
 // last day of the target month; days, weeks, and clock units are applied after
 // calendar units in s.Start's fixed offset.
 func (s ISO8601) Occurrence(k int64) (time.Time, bool) {
-	if k < 0 {
+	if s.Start.IsZero() || k < 0 {
 		return time.Time{}, false
 	}
 	if s.Repeats >= 0 && k > s.Repeats {
@@ -41,6 +41,9 @@ func (s ISO8601) Occurrence(k int64) (time.Time, bool) {
 // NextAfter returns the earliest occurrence of s strictly after ref, or
 // (time.Time{}, false) if no such occurrence exists.
 func (s ISO8601) NextAfter(ref time.Time) (time.Time, bool) {
+	if s.Start.IsZero() {
+		return time.Time{}, false
+	}
 	k, ok := s.indexAfter(ref)
 	if !ok {
 		return time.Time{}, false
@@ -49,9 +52,9 @@ func (s ISO8601) NextAfter(ref time.Time) (time.Time, bool) {
 }
 
 // LatestAtOrBefore returns the latest occurrence of s at or before ref, or
-// (time.Time{}, false) if ref is before s.Start.
+// (time.Time{}, false) if ref is before s.Start or s has no start time.
 func (s ISO8601) LatestAtOrBefore(ref time.Time) (time.Time, bool) {
-	if ref.Before(s.Start) {
+	if s.Start.IsZero() || ref.Before(s.Start) {
 		return time.Time{}, false
 	}
 	if s.Repeats == 0 {
@@ -90,12 +93,16 @@ func (s ISO8601) fixedIndexAfter(ref time.Time) (int64, bool) {
 			return s.Repeats + 1, false
 		}
 	}
-	diffSec, ok := subInt64(ref.Unix(), s.Start.Unix())
-	if !ok {
-		return s.findFirstOverflowFixed(stepSec), false
+	// Clamp ref to the first instant past maxOccurrenceYear UTC so diffSec stays
+	// bounded without overflowing int64.
+	maxEnd := time.Date(maxOccurrenceYear+1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	effectiveRef := ref
+	if effectiveRef.After(maxEnd) {
+		effectiveRef = maxEnd
 	}
-	if diffSec < 0 {
-		return 0, false
+	diffSec, ok := subInt64(effectiveRef.Unix(), s.Start.Unix())
+	if !ok || diffSec < 0 {
+		return 1, false
 	}
 	k := diffSec / stepSec
 	if s.Repeats >= 0 && k > s.Repeats {
@@ -109,37 +116,9 @@ func (s ISO8601) fixedIndexAfter(ref time.Time) (int64, bool) {
 		if t.After(ref) {
 			break
 		}
-		if k == math.MaxInt64 {
-			return k, false
-		}
 		k++
 	}
-	for k > 0 {
-		prev, valid := addScaledDuration(s.Start, s.Interval, k-1)
-		if !valid || !prev.After(ref) {
-			break
-		}
-		k--
-	}
-	if s.Repeats >= 0 && k > s.Repeats {
-		return s.Repeats + 1, false
-	}
 	return k, true
-}
-
-// findFirstOverflowFixed returns the smallest k >= 1 where addScaledDuration
-// exceeds maxOccurrenceYear for a fixed-step interval.
-func (s ISO8601) findFirstOverflowFixed(stepSec int64) int64 {
-	maxEnd := time.Date(maxOccurrenceYear+1, time.January, 1, 0, 0, 0, 0, time.UTC)
-	diffSec, ok := subInt64(maxEnd.Unix(), s.Start.Unix())
-	if !ok || diffSec <= 0 {
-		return 1
-	}
-	hi := diffSec/stepSec + calendarBoundPad
-	if s.Repeats >= 0 && hi > s.Repeats {
-		hi = s.Repeats
-	}
-	return s.findFirstInvalid(hi)
 }
 
 // findFirstInvalid binary-searches [1, hi] for the smallest k whose occurrence
@@ -168,7 +147,11 @@ func (s ISO8601) calendarIndexAfter(ref time.Time) (int64, bool) {
 		}
 	}
 	refInLoc := ref.In(s.Start.Location())
-	diffMonths := (int64(refInLoc.Year())-int64(s.Start.Year()))*monthsPerYear +
+	refYear := int64(refInLoc.Year())
+	if refYear > maxOccurrenceYear+1 {
+		refYear = maxOccurrenceYear + 1
+	}
+	diffMonths := (refYear-int64(s.Start.Year()))*monthsPerYear +
 		int64(refInLoc.Month()-s.Start.Month())
 	if diffMonths < 0 {
 		diffMonths = 0
@@ -176,13 +159,6 @@ func (s ISO8601) calendarIndexAfter(ref time.Time) (int64, bool) {
 	hi := diffMonths/stepMonths + calendarBoundPad
 	if s.Repeats >= 0 && hi > s.Repeats {
 		hi = s.Repeats
-	}
-	// Ensure hi is strictly after ref (or overflows, which is past any valid ref).
-	if t, valid := addScaledDuration(s.Start, s.Interval, hi); valid && !t.After(ref) {
-		if s.Repeats >= 0 {
-			return s.Repeats + 1, false
-		}
-		hi++
 	}
 	lo := int64(1)
 	for lo < hi {
@@ -193,9 +169,6 @@ func (s ISO8601) calendarIndexAfter(ref time.Time) (int64, bool) {
 		} else {
 			lo = mid + 1
 		}
-	}
-	if s.Repeats >= 0 && lo > s.Repeats {
-		return s.Repeats + 1, false
 	}
 	if _, valid := addScaledDuration(s.Start, s.Interval, lo); !valid {
 		return lo, false
@@ -246,9 +219,9 @@ func addScaledDuration(start time.Time, d Duration, k int64) (time.Time, bool) {
 			return time.Time{}, false
 		}
 		t = time.Unix(targetUnix, int64(t.Nanosecond())).In(start.Location())
-		if t.Year() > maxOccurrenceYear {
-			return time.Time{}, false
-		}
+	}
+	if t.Year() > maxOccurrenceYear || t.UTC().Year() > maxOccurrenceYear {
+		return time.Time{}, false
 	}
 	return t, true
 }

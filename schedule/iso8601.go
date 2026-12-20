@@ -40,9 +40,10 @@ func (s ISO8601) OneOff() bool {
 }
 
 // MaxRuns returns the total number of permitted occurrences (1 for R0, N+1 for
-// RN) and true, or (0, false) for an unlimited schedule.
+// RN) and true, or (0, false) for an unlimited schedule or an out-of-range
+// repeat count.
 func (s ISO8601) MaxRuns() (int64, bool) {
-	if s.Repeats < 0 {
+	if s.Repeats < 0 || s.Repeats == math.MaxInt64 {
 		return 0, false
 	}
 	return s.Repeats + 1, true
@@ -152,12 +153,18 @@ func parseStartPart(part string) (time.Time, error) {
 	return t, nil
 }
 
-func parseScheduleDuration(repeats int64, isLegacyNeg, hasDurPart bool, durPart string) (Duration, []string, error) {
+func parseScheduleDuration(
+	repeats int64,
+	isLegacyNeg, hasDurPart bool,
+	durPart string,
+) (Duration, []string, error) {
 	if isLegacyNeg {
 		if !hasDurPart || durPart == "" {
-			return Duration{}, nil, fieldErr(partDuration, "duration is required for legacy negative repeat schedules")
+			return Duration{}, nil, fieldErr(
+				partDuration, "duration is required for legacy negative repeat schedules",
+			)
 		}
-		if _, err := ParseDuration(durPart); err != nil {
+		if _, err := parseDuration(fieldSchedule, partDuration, durPart); err != nil {
 			return Duration{}, nil, err
 		}
 		return Duration{}, []string{"negative repeat count is deprecated and runs once; use R0/<start>"}, nil
@@ -167,7 +174,7 @@ func parseScheduleDuration(repeats int64, isLegacyNeg, hasDurPart bool, durPart 
 		if !hasDurPart || durPart == "" {
 			return Duration{}, nil, nil
 		}
-		if _, err := ParseDuration(durPart); err != nil {
+		if _, err := parseDuration(fieldSchedule, partDuration, durPart); err != nil {
 			return Duration{}, nil, err
 		}
 		return Duration{}, []string{"duration on R0 schedule is deprecated and ignored; use R0/<start>"}, nil
@@ -176,7 +183,7 @@ func parseScheduleDuration(repeats int64, isLegacyNeg, hasDurPart bool, durPart 
 	if !hasDurPart || durPart == "" {
 		return Duration{}, nil, fieldErr(partDuration, "is required for repeating schedules")
 	}
-	dur, err := ParseDuration(durPart)
+	dur, err := parseDuration(fieldSchedule, partDuration, durPart)
 	if err != nil {
 		return Duration{}, nil, err
 	}
